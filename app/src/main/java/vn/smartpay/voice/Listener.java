@@ -1,3 +1,113 @@
 package vn.smartpay.voice;
-import android.service.notification.*;import android.app.*;import android.content.*;import java.util.*;import java.util.regex.*;import java.text.*;import org.json.*;
-public class Listener extends NotificationListenerService {public void onNotificationPosted(StatusBarNotification s){SharedPreferences p=getSharedPreferences("data",0);String pkg=s.getPackageName();if(!p.getBoolean("app:"+pkg,false))return;String body=String.valueOf(s.getNotification().extras.getCharSequence(Notification.EXTRA_BIG_TEXT,s.getNotification().extras.getCharSequence(Notification.EXTRA_TEXT,"")));String lower=body.toLowerCase(Locale.ROOT);if(lower.contains("otp")||lower.contains("mã xác thực")||lower.contains("trừ tiền")||lower.contains("thanh toán"))return;Matcher m=Pattern.compile("(?:\\+\\s*|(?:nhận được|vừa nhận|ghi có|tiền vào)\\s*:?\\s*)([0-9]+(?:[.,][0-9]{3})*)\\s*(?:vnd|vnđ|đ|₫|đồng)(?![\\p{L}])",Pattern.CASE_INSENSITIVE|Pattern.UNICODE_CASE).matcher(body);if(!m.find())return;long amount;try{amount=Long.parseLong(m.group(1).replaceAll("[.,]",""));}catch(Exception e){return;}if(amount<=0||m.find())return;String key=s.getKey()+":"+s.getPostTime()+":"+amount;try{JSONArray rows=new JSONArray(p.getString("rows","[]"));for(int i=0;i<rows.length();i++)if(rows.getJSONObject(i).getString("key").equals(key))return;Date now=new Date(s.getPostTime());String label=getPackageManager().getApplicationLabel(getPackageManager().getApplicationInfo(pkg,0)).toString();rows.put(new JSONObject().put("key",key).put("amount",amount).put("source",label).put("day",new SimpleDateFormat("yyyy-MM-dd",Locale.ROOT).format(now)).put("time",new SimpleDateFormat("HH:mm:ss",Locale.ROOT).format(now)));p.edit().putString("rows",rows.toString()).apply();if(p.getBoolean("enabled",true))Voice.say(this,amount);}catch(Exception e){}}}
+
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Bundle;
+import android.service.notification.NotificationListenerService;
+import android.service.notification.StatusBarNotification;
+import android.util.Log;
+
+import java.util.OptionalLong;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class Listener extends NotificationListenerService {
+    private static final String TAG = "SmartPayListener";
+    private static final ExecutorService HISTORY_WRITER = Executors.newSingleThreadExecutor();
+    private static final String[] TEXT_FIELDS = {
+            Notification.EXTRA_TITLE, Notification.EXTRA_TITLE_BIG, Notification.EXTRA_TEXT,
+            Notification.EXTRA_BIG_TEXT, Notification.EXTRA_SUB_TEXT, Notification.EXTRA_SUMMARY_TEXT,
+            Notification.EXTRA_INFO_TEXT, Notification.EXTRA_CONVERSATION_TITLE
+    };
+
+    @Override
+    public void onNotificationPosted(StatusBarNotification posted) {
+        BankSource source = BankSource.fromPackage(posted.getPackageName());
+        if (source == null) {
+            return;
+        }
+
+        Context app = getApplicationContext();
+        SharedPreferences preferences = app.getSharedPreferences("data", Context.MODE_PRIVATE);
+        if (!source.isEnabled(preferences)) {
+            return;
+        }
+
+        Notification notification = posted.getNotification();
+        Bundle extras = notification.extras;
+        if ((notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0
+                || extras == null || hasVerificationText(extras)) {
+            return;
+        }
+
+        String title = readText(extras, Notification.EXTRA_TITLE_BIG);
+        if (title.trim().isEmpty()) {
+            title = readText(extras, Notification.EXTRA_TITLE);
+        }
+        String body = readText(extras, Notification.EXTRA_BIG_TEXT);
+        if (body.trim().isEmpty()) {
+            body = readText(extras, Notification.EXTRA_TEXT);
+        }
+        if (body.trim().isEmpty()) {
+            CharSequence[] lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+            if (lines != null && lines.length == 1 && lines[0] != null) {
+                body = lines[0].toString();
+            }
+        }
+
+        OptionalLong amount = TransactionParser.incomingAmount(title, body);
+        if (amount.isPresent()) {
+            recordIncoming(app, preferences, source, amount.getAsLong(), posted, title, body);
+        }
+    }
+
+    @Override
+    public void onListenerDisconnected() {
+        ComponentName component = new ComponentName(this, Listener.class);
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager.isNotificationListenerAccessGranted(component)) {
+            requestRebind(component);
+        }
+    }
+
+    private static void recordIncoming(Context app, SharedPreferences preferences, BankSource source,
+                                       long amount, StatusBarNotification posted,
+                                       String title, String body) {
+        long postedAt = posted.getPostTime();
+        String key = posted.getKey();
+        HISTORY_WRITER.execute(() -> {
+            try {
+                if (TransactionStore.get(app).record(source, amount, postedAt, key, title, body)
+                        && preferences.getBoolean("enabled", true)) {
+                    Voice.say(app, amount);
+                }
+            } catch (RuntimeException ignored) {
+                Log.w(TAG, "Could not save incoming transaction");
+            }
+        });
+    }
+
+    private static boolean hasVerificationText(Bundle extras) {
+        StringBuilder visibleText = new StringBuilder();
+        for (String field : TEXT_FIELDS) {
+            visibleText.append(' ').append(readText(extras, field));
+        }
+        CharSequence[] lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+        if (lines != null) {
+            for (CharSequence line : lines) {
+                if (line != null) {
+                    visibleText.append(' ').append(line);
+                }
+            }
+        }
+        return TransactionParser.containsVerificationCode(visibleText.toString());
+    }
+
+    private static String readText(Bundle extras, String field) {
+        CharSequence value = extras.getCharSequence(field);
+        return value == null ? "" : value.toString();
+    }
+}
