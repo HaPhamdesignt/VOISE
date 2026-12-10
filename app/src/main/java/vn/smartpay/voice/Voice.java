@@ -1,0 +1,3 @@
+package vn.smartpay.voice;
+import android.content.*;import android.speech.tts.*;import java.util.*;
+public class Voice {static TextToSpeech t;static boolean ready;static ArrayDeque<String> q=new ArrayDeque<>();static synchronized void say(Context c,long n){q.add("Bạn vừa nhận được "+Main.fmt(n)+" đồng");if(t==null){t=new TextToSpeech(c.getApplicationContext(),status->{synchronized(Voice.class){ready=status==TextToSpeech.SUCCESS && t.setLanguage(new Locale("vi","VN"))>=0;if(ready)drain();else q.clear();}});}else if(ready)drain();}static void drain(){while(!q.isEmpty())t.speak(q.remove(),TextToSpeech.QUEUE_ADD,null,UUID.randomUUID().toString());}}
